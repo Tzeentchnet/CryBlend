@@ -59,6 +59,19 @@ class IvoMeshSubset:
     unknown1: int = 0
     unknown2: int = 0
 
+    @property
+    def vertex_base(self) -> int:
+        """Index base added to 16-bit indices for this subset (offset +20).
+
+        Stored in the legacy ``unknown`` field; exposed under this name
+        to match VerseForge's verified Star Citizen ``#ivo`` subset layout.
+        """
+        return self.unknown
+
+    @vertex_base.setter
+    def vertex_base(self, value: int) -> None:
+        self.unknown = value
+
 
 @dataclass
 class NodeMeshCombo:

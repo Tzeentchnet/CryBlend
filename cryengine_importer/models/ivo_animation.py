@@ -48,17 +48,18 @@ class IvoPositionFormat(IntEnum):
     SNormPacked = 0xC2
 
 
-# FLT_MAX sentinel: SNormPacked uses this in the channel-mask vector
-# to indicate that a channel is *inactive* (no data on disk for it).
-# Stored as IEEE-754 float32 on disk, so the value we compare against
-# must also be the float32-quantized representation — otherwise the
-# round-tripped value compares slightly less than a Python double of
-# 3.4028235e38 and we'd misread an inactive channel as active.
+# FLT_MAX sentinel: SNormPacked / SNormFull use >= 1e30 (typically
+# FLT_MAX) in the scale vector to indicate that a channel is *inactive*
+# (static — holds its offset value with no per-key payload).
 import struct as _struct
 
 FLT_MAX_SENTINEL: float = _struct.unpack(
     "<f", _struct.pack("<f", 3.4028235e38)
 )[0]
+
+# Locator track that moves the whole object (CRC32 of root locator);
+# never applied to the rig. Matches VerseForge caf.py#ROOT_HASH.
+IVO_ROOT_HASH: int = 0x16F4F95B
 
 
 # --- helper functions ---------------------------------------------------
@@ -88,47 +89,69 @@ def decompress_snorm(snorm: int, scale: float) -> float:
     return (snorm / 32767.0) * scale
 
 
-def is_channel_active(channel_mask_value: float) -> bool:
-    """True when a SNormPacked channel-mask entry is *not* the
-    FLT_MAX inactive sentinel."""
-    return channel_mask_value < FLT_MAX_SENTINEL
+def is_channel_active(scale_value: float) -> bool:
+    """True when a position scale entry is *not* the FLT_MAX inactive sentinel."""
+    return scale_value < 1e30 and scale_value < FLT_MAX_SENTINEL
 
 
 def read_time_keys(
     br: "BinaryReader", count: int, format_flags: int
 ) -> list[float]:
-    """Read ``count`` time keys per the format-flag's low nibble.
+    """Read ``count`` frame indices per ``format_flags & 0xFF``.
 
-    - ``0x0`` (ubyte time array): ``count`` u8 values.
-    - ``0x2`` (u16 time header): u16 startTime, u16 endTime, u32 marker,
-      then ``count`` linearly interpolated values across [start, end].
+    Matches VerseForge's verified Star Citizen ``#caf`` / ``#dba`` layout:
+
+    - ``0x40`` (or low nibble ``0x0``): ``count`` unsigned bytes.
+    - ``0x41`` (or low nibble ``0x1``): ``count`` unsigned shorts (``u16``).
+    - ``0x42`` (key bitmask): ``u16 start, u16 end``, followed by
+      ``ceil((end - start + 1) / 8)`` bitmask bytes where each set bit
+      ``i`` emits frame ``start + i``.
     """
-    times: list[float] = []
-    tf = get_time_format(format_flags)
-    if tf == 0x00:
-        for _ in range(count):
-            times.append(float(br.read_u8()))
-    else:
+    fmt = format_flags & 0xFF
+    low = format_flags & 0x0F
+    if fmt == 0x40 or low == 0x00:
+        return [float(br.read_u8()) for _ in range(count)]
+    if fmt == 0x41 or low == 0x01:
+        return [float(br.read_u16()) for _ in range(count)]
+    if fmt == 0x42 or low == 0x02:
         start = br.read_u16()
         end = br.read_u16()
-        br.read_u32()  # marker (unused)
-        if count == 1:
-            times.append(float(start))
-        else:
-            span = end - start
-            for t in range(count):
-                norm = t / (count - 1)
-                times.append(start + norm * span)
-    return times
+        if end < start:
+            raise ValueError(f"Invalid IVO key bitmask range {start}..{end}")
+        nbits = end - start + 1
+        nbytes = (nbits + 7) // 8
+        bits = br.read_bytes(nbytes)
+        times = [
+            float(start + i)
+            for i in range(nbits)
+            if (bits[i >> 3] >> (i & 7)) & 1
+        ]
+        if len(times) != count:
+            raise ValueError(
+                f"IVO key bitmask has {len(times)} keys, expected {count}"
+            )
+        return times
+    raise ValueError(f"Unknown IVO key time format 0x{fmt:02x}")
 
 
-def read_rotation_keys(br: "BinaryReader", count: int) -> list[_QUAT]:
-    """Read ``count`` uncompressed quaternions (16 bytes each).
+def read_rotation_keys(
+    br: "BinaryReader", count: int, format_flags: int = 0x8040
+) -> list[_QUAT]:
+    """Read ``count`` rotation keys per the high byte of ``format_flags``.
 
-    All four bit-pattern variants seen in the wild (0x00, 0x40, 0x42)
-    are still uncompressed quats; the C# code unifies them.
+    Matches VerseForge's verified Star Citizen ``#caf`` / ``#dba`` layout:
+
+    - ``0x80``: uncompressed ``xyzw`` float32 quaternions (16 bytes/key).
+    - ``0x82``: SmallTree 48-bit packed quaternions (6 bytes/key).
+    - Unknown formats (e.g. ``0x83`` seen in character clips): return
+      ``[]`` so callers skip the track gracefully.
     """
-    return [br.read_quat() for _ in range(count)]
+    fmt = (format_flags >> 8) & 0xFF
+    if fmt == 0x80:
+        return [br.read_quat() for _ in range(count)]
+    if fmt == 0x82:
+        return [br.read_small_tree_48bit_quat() for _ in range(count)]
+    return []
 
 
 def read_position_keys(
@@ -136,43 +159,49 @@ def read_position_keys(
 ) -> list[_VEC3]:
     """Read ``count`` position keys per :func:`get_position_format`.
 
-    Returns an empty list when the format is unknown (matches the C#
-    behaviour of falling through the switch).
+    Matches VerseForge's verified Star Citizen ``#caf`` / ``#dba`` layout:
+
+    - ``0xC0`` (``FloatVector3``): ``count`` float32 triples (12 bytes/key).
+    - ``0xC1`` / ``0xC2``: 24-byte header ``(scale_x, scale_y, scale_z,
+      off_x, off_y, off_z)``, followed by unsigned ``u16`` samples for
+      each active axis (``scale[k] < 1e30``). Value is
+      ``off[k] + raw * scale[k]``. ``0xC1`` stores active axes
+      interleaved (key by key: ``x0 z0 x1 z1 ...``); ``0xC2`` stores
+      them planar (axis by axis: ``x0 x1 ... z0 z1 ...``).
+    - Unknown formats: return ``[]``.
     """
-    positions: list[_VEC3] = []
     fmt = get_position_format(format_flags)
 
     if fmt == IvoPositionFormat.FloatVector3:
-        for _ in range(count):
-            positions.append(br.read_vec3())
+        return [br.read_vec3() for _ in range(count)]
 
-    elif fmt == IvoPositionFormat.SNormFull:
-        # 24-byte header: channelMask (12 bytes) + scale (12 bytes).
-        br.read_vec3()  # channel mask (unused for "full")
+    if fmt in (IvoPositionFormat.SNormFull, IvoPositionFormat.SNormPacked):
         scale = br.read_vec3()
-        for _ in range(count):
-            sx = br.read_i16()
-            sy = br.read_i16()
-            sz = br.read_i16()
-            positions.append((
-                decompress_snorm(sx, scale[0]),
-                decompress_snorm(sy, scale[1]),
-                decompress_snorm(sz, scale[2]),
-            ))
+        offset = br.read_vec3()
+        active = [k for k in range(3) if is_channel_active(scale[k])]
+        n_active = len(active)
+        if n_active == 0:
+            return [offset for _ in range(count)]
+        raw = [br.read_u16() for _ in range(count * n_active)]
+        positions: list[_VEC3] = []
+        if fmt == IvoPositionFormat.SNormFull:
+            # 0xC1: key-by-key (interleaved across active axes).
+            for i in range(count):
+                vals = [offset[0], offset[1], offset[2]]
+                base = i * n_active
+                for j, axis in enumerate(active):
+                    vals[axis] = offset[axis] + raw[base + j] * scale[axis]
+                positions.append((vals[0], vals[1], vals[2]))
+        else:
+            # 0xC2: axis-by-axis (planar / SoA across keys).
+            for i in range(count):
+                vals = [offset[0], offset[1], offset[2]]
+                for j, axis in enumerate(active):
+                    vals[axis] = offset[axis] + raw[j * count + i] * scale[axis]
+                positions.append((vals[0], vals[1], vals[2]))
+        return positions
 
-    elif fmt == IvoPositionFormat.SNormPacked:
-        channel_mask = br.read_vec3()
-        scale = br.read_vec3()
-        x_active = is_channel_active(channel_mask[0])
-        y_active = is_channel_active(channel_mask[1])
-        z_active = is_channel_active(channel_mask[2])
-        for _ in range(count):
-            x = decompress_snorm(br.read_i16(), scale[0]) if x_active else 0.0
-            y = decompress_snorm(br.read_i16(), scale[1]) if y_active else 0.0
-            z = decompress_snorm(br.read_i16(), scale[2]) if z_active else 0.0
-            positions.append((x, y, z))
-
-    return positions
+    return []
 
 
 # --- data classes -------------------------------------------------------
@@ -219,15 +248,30 @@ class IvoAnimControllerEntry:
 
 @dataclass
 class IvoDBAMetaEntry:
-    """44-byte per-animation metadata record from a DBA library."""
+    """48-byte per-animation metadata record from a DBA library.
+
+    Matches VerseForge's verified layout (same 48-byte header as
+    ``ChunkIvoAnimInfo_901``): flags(4), fps(2), num_controllers(2),
+    unknown1(4), start_frame(4), end_frame(4), start_rotation(16),
+    start_position(12).
+    """
 
     flags: int = 0
     frames_per_second: int = 0
     num_controllers: int = 0
     unknown1: int = 0
-    unknown2: int = 0
+    start_frame: int = 0
+    end_frame: int = 0
     start_rotation: _QUAT = (0.0, 0.0, 0.0, 1.0)
     start_position: _VEC3 = (0.0, 0.0, 0.0)
+
+    @property
+    def is_additive(self) -> bool:
+        return bool(self.flags & 1)
+
+    @property
+    def is_pose(self) -> bool:
+        return self.end_frame - self.start_frame <= 1
 
 
 @dataclass
@@ -253,6 +297,7 @@ class IvoAnimationBlock:
 __all__ = [
     "IvoPositionFormat",
     "FLT_MAX_SENTINEL",
+    "IVO_ROOT_HASH",
     "get_position_format",
     "get_time_format",
     "decompress_snorm",

@@ -248,6 +248,14 @@ def _build_bpy_mesh(
             # CryEngine V is top-down; Blender expects bottom-up.
             uv_data[loop.index].uv = (u, 1.0 - v)
 
+    if geom.uvs2 and len(geom.uvs2) >= len(geom.positions):
+        uv2_layer = mesh.uv_layers.new(name="UVMap2")
+        uv2_data = uv2_layer.data
+        uvs2 = geom.uvs2
+        for loop in mesh.loops:
+            u, v = uvs2[loop.vertex_index]
+            uv2_data[loop.index].uv = (u, 1.0 - v)
+
     if geom.colors and len(geom.colors) >= len(geom.positions):
         try:
             color_layer = mesh.color_attributes.new(

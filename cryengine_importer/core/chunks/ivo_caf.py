@@ -94,33 +94,41 @@ class ChunkIvoCAF900(ChunkIvoCAF):
             ctrl_start = self.controller_offsets[i]
 
             if ctrl.has_rotation and ctrl.num_rot_keys > 0:
-                if ctrl.rot_time_offset > 0:
-                    br.seek(ctrl_start + ctrl.rot_time_offset)
-                    times = read_time_keys(
+                try:
+                    if ctrl.rot_time_offset > 0:
+                        br.seek(ctrl_start + ctrl.rot_time_offset)
+                        times = read_time_keys(
+                            br, ctrl.num_rot_keys, ctrl.rot_format_flags
+                        )
+                    else:
+                        times = [float(t) for t in range(ctrl.num_rot_keys)]
+
+                    br.seek(ctrl_start + ctrl.rot_data_offset)
+                    rotations = read_rotation_keys(
                         br, ctrl.num_rot_keys, ctrl.rot_format_flags
                     )
-                else:
-                    times = [float(t) for t in range(ctrl.num_rot_keys)]
-                self.rotation_times[bone_hash] = times
-
-                br.seek(ctrl_start + ctrl.rot_data_offset)
-                self.rotations[bone_hash] = read_rotation_keys(
-                    br, ctrl.num_rot_keys
-                )
+                    if rotations:
+                        self.rotation_times[bone_hash] = times
+                        self.rotations[bone_hash] = rotations
+                except (EOFError, ValueError):
+                    pass
 
             if ctrl.has_position and ctrl.num_pos_keys > 0:
-                if ctrl.pos_time_offset > 0:
-                    br.seek(ctrl_start + ctrl.pos_time_offset)
-                    times = read_time_keys(
+                try:
+                    if ctrl.pos_time_offset > 0:
+                        br.seek(ctrl_start + ctrl.pos_time_offset)
+                        times = read_time_keys(
+                            br, ctrl.num_pos_keys, ctrl.pos_format_flags
+                        )
+                    else:
+                        times = [float(t) for t in range(ctrl.num_pos_keys)]
+
+                    br.seek(ctrl_start + ctrl.pos_data_offset)
+                    positions = read_position_keys(
                         br, ctrl.num_pos_keys, ctrl.pos_format_flags
                     )
-                else:
-                    times = [float(t) for t in range(ctrl.num_pos_keys)]
-                self.position_times[bone_hash] = times
-
-                br.seek(ctrl_start + ctrl.pos_data_offset)
-                positions = read_position_keys(
-                    br, ctrl.num_pos_keys, ctrl.pos_format_flags
-                )
-                if positions:
-                    self.positions[bone_hash] = positions
+                    if positions:
+                        self.position_times[bone_hash] = times
+                        self.positions[bone_hash] = positions
+                except (EOFError, ValueError):
+                    pass

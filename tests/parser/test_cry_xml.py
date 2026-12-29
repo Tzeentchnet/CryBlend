@@ -40,6 +40,13 @@ def test_plain_xml_passthrough() -> None:
     assert root.attrib["color"] == "red"
 
 
+def test_plain_xml_strips_utf8_bom() -> None:
+    xml = b"\xef\xbb\xbf<?xml version='1.0'?><Material color='blue'/>"
+    root = cry_xml.read_stream(io.BytesIO(xml))
+    assert root.tag == "Material"
+    assert root.attrib["color"] == "blue"
+
+
 def test_fixtures_present() -> None:
     """The committed MTL fixtures must parse without error."""
     if not _FIXTURES.exists():

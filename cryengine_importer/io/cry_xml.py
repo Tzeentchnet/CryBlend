@@ -45,8 +45,11 @@ def read_stream(stream: BinaryIO) -> ET.Element:
     if peek.startswith(CRYXMLB_MAGIC):
         return _load_cryxmlb(BinaryReader(stream))
 
-    # Plain XML. Read remainder and let ET parse.
-    return ET.parse(stream).getroot()
+    # Plain XML. Strip UTF-8 BOM if present and let ET parse.
+    raw = stream.read()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    return ET.fromstring(raw)
 
 
 # --------------------------------------------------------------------- pbxml
@@ -172,14 +175,15 @@ def _load_cryxmlb(br: BinaryReader) -> ET.Element:
 
     # --- build elements + attach attrs + stitch tree ---
     elements: dict[int, ET.Element] = {}
-    attr_idx = 0
     root: ET.Element | None = None
     for node_id, nd in enumerate(nodes):
         el = ET.Element(s(nd["name_off"]))
-        for _ in range(nd["attr_count"]):
-            k_off, v_off = attrs[attr_idx]
-            attr_idx += 1
-            el.set(s(k_off), s(v_off, "BUGGED"))
+        first_attr = nd["first_attr"]
+        for j in range(nd["attr_count"]):
+            idx = first_attr + j
+            if 0 <= idx < len(attrs):
+                k_off, v_off = attrs[idx]
+                el.set(s(k_off), s(v_off, "BUGGED"))
         elements[node_id] = el
         parent = elements.get(nd["parent_id"])
         if parent is not None:

@@ -313,7 +313,14 @@ def find_split_sidecars(
     *,
     max_index: int = 64,
 ) -> tuple[DdsSidecar, ...]:
-    """Find DDS-Unsplitter-style numbered sidecars next to ``path``."""
+    """Find DDS-Unsplitter-style numbered sidecars next to ``path``.
+
+    Handles both CryEngine split layouts:
+
+    - Classic: ``texture.dds.0``, ``texture.dds.1``, ..., ``texture.dds.N``
+    - Star Citizen: ``texture.dds`` (header + smallest mips, index 0),
+      ``texture.dds.1``, ..., ``texture.dds.N`` (largest mip)
+    """
     for base in _split_bases(path):
         out: list[DdsSidecar] = []
         for index in range(max_index + 1):
@@ -331,6 +338,19 @@ def find_split_sidecars(
             except Exception:
                 continue
         if out:
+            if out[0].index == 1 and base.lower().endswith(".dds"):
+                try:
+                    if pack_fs.exists(base):
+                        out.insert(
+                            0,
+                            DdsSidecar(
+                                index=0,
+                                path=base,
+                                size=len(pack_fs.read_all_bytes(base)),
+                            ),
+                        )
+                except Exception:
+                    pass
             return tuple(out)
     return ()
 

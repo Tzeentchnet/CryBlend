@@ -18,7 +18,9 @@ match the C# reference:
 
 - IVOINDICES — u16 / u32 indices
 - IVOVERTSUVS / IVOVERTSUVS2 — packed pos + colour + uv (16 / 20 bpe)
-- IVONORMALS / IVONORMALS2 — CryHalf2 (4 bpe) or float3 (12 bpe)
+- IVONORMALS — CryHalf2 (4 bpe) or float3 (12 bpe)
+- IVOUVS2 (0x38A581FE) — second UV set (half2, 4 bpe; used for camo/
+  livery stencils)
 - IVOTANGENTS — snorm-quat tangents (8 bpe) or tangent + bitangent
   pair (16 bpe)
 - IVOQTANGENTS — snorm-quat (8 bpe) or float-quat (16 bpe)
@@ -59,6 +61,7 @@ class ChunkIvoSkinMesh(Chunk):
         self.indices_bpe: int = 0
         self.verts_uvs: list[VertUV] = []
         self.verts_uvs_bpe: int = 0
+        self.uvs2: list[tuple[float, float]] = []
         self.normals: list[tuple[float, float, float]] = []
         self.normals_bpe: int = 0
         self.tangents: list[tuple[float, float, float, float]] = []
@@ -194,15 +197,38 @@ class ChunkIvoSkinMesh900(ChunkIvoSkinMesh):
         n_indices = self.mesh_details.number_of_indices
         has_indices = False
 
-        while br.tell() < end:
+        _IVO_STREAMS = (
+            DatastreamType.IVOINDICES,
+            DatastreamType.IVOVERTSUVS,
+            DatastreamType.IVOVERTSUVS2,
+            DatastreamType.IVOUVS2,
+            DatastreamType.IVONORMALS,
+            DatastreamType.IVOTANGENTS,
+            DatastreamType.IVOQTANGENTS,
+            DatastreamType.IVOBONEMAP,
+            DatastreamType.IVOBONEMAP32,
+            DatastreamType.IVOCOLORS2,
+            DatastreamType.IVOUNKNOWN,
+        )
+
+        while br.tell() + 8 <= end:
             try:
                 ds_raw = br.read_u32()
             except EOFError:
                 break
             ds = _safe_dst(ds_raw)
+            if ds not in _IVO_STREAMS:
+                # Padding (4/8/12+ bytes) between streams — advance 4
+                # bytes and keep scanning for the next IVO stream tag.
+                continue
             try:
                 bpe = br.read_u32()
             except EOFError:
+                break
+            if bpe == 0 or bpe > 64:
+                break
+            count = n_indices if ds == DatastreamType.IVOINDICES else n_verts
+            if br.tell() + count * bpe > end:
                 break
 
             if ds == DatastreamType.IVOINDICES:
@@ -213,10 +239,19 @@ class ChunkIvoSkinMesh900(ChunkIvoSkinMesh):
                 self.indices = _read_indices(br, n_indices, bpe)
                 br.align_to(8)
             elif ds in (DatastreamType.IVOVERTSUVS, DatastreamType.IVOVERTSUVS2):
-                self.verts_uvs_bpe = bpe
-                self.verts_uvs = _read_verts_uvs(br, n_verts, bpe)
+                if not self.verts_uvs:
+                    self.verts_uvs_bpe = bpe
+                    self.verts_uvs = _read_verts_uvs(br, n_verts, bpe)
+                else:
+                    br.skip(bpe * n_verts)
                 br.align_to(8)
-            elif ds in (DatastreamType.IVONORMALS, DatastreamType.IVONORMALS2):
+            elif ds == DatastreamType.IVOUVS2:
+                if bpe == 4 and not self.uvs2:
+                    self.uvs2 = [br.read_uv_half() for _ in range(n_verts)]
+                else:
+                    br.skip(bpe * n_verts)
+                br.align_to(8)
+            elif ds == DatastreamType.IVONORMALS:
                 self.normals_bpe = bpe
                 self.normals = _read_normals(br, n_verts, bpe)
                 br.align_to(8)
@@ -238,7 +273,3 @@ class ChunkIvoSkinMesh900(ChunkIvoSkinMesh):
             elif ds == DatastreamType.IVOUNKNOWN:
                 br.skip(bpe * n_verts)
                 br.align_to(8)
-            else:
-                # Unknown stream — match C#: nudge forward by 4 and try
-                # again on the next iteration.
-                br.skip(4)

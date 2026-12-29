@@ -145,6 +145,8 @@ def _build_geometry_ivo(
     geom = MeshGeometry()
     geom.positions = [v.vertex for v in mesh.verts_uvs]
     geom.uvs = [v.uv for v in mesh.verts_uvs]
+    if mesh.uvs2 and len(mesh.uvs2) == len(mesh.verts_uvs):
+        geom.uvs2 = list(mesh.uvs2)
     if mesh.colors:
         geom.colors = list(mesh.colors)
     elif mesh.verts_uvs:
@@ -179,23 +181,30 @@ def _build_geometry_ivo(
     if not matching:
         return None
 
-    # IVO index buffer is encoded per-subset relative to the *first*
-    # index value of that subset, not as absolute vertex indices.
-    # Mirror C# ColladaModelRenderer.Geometry.cs:
-    #   firstGlobal = indices[subset.FirstIndex]
-    #   global_idx  = (indices[k] - firstGlobal) + subset.FirstVertex
-    # For "well-behaved" subsets indices[FirstIndex] already == FirstVertex
-    # (no-op), but Star Citizen meshes pack later subsets starting at 0.
+    # IVO 16-bit indices can be relative to a per-subset vertex base.
+    # VerseForge verified that IvoMeshSubset offset +20 (``vertex_base`` /
+    # legacy ``unknown``) stores the exact base added to each index.
+    # When ``vertex_base`` is 0, fall back to shifting local subsets using
+    # the subset's *minimum* index (never ``raw_indices[first_index]``,
+    # which can go negative when the first triangle does not reference the
+    # lowest vertex in the subset).
     raw_indices = mesh.indices
     rebased = list(raw_indices)
     for s in mesh.mesh_subsets:
-        if s.num_indices <= 0 or s.first_index >= len(raw_indices):
+        end = min(s.first_index + s.num_indices, len(raw_indices))
+        if s.num_indices <= 0 or s.first_index < 0 or s.first_index >= len(raw_indices):
             continue
-        first_global = raw_indices[s.first_index]
-        delta = s.first_vertex - first_global
+        if s.vertex_base:
+            delta = s.vertex_base
+        else:
+            min_idx = min(raw_indices[s.first_index:end])
+            delta = (
+                s.first_vertex - min_idx
+                if s.first_vertex > 0 and min_idx < s.first_vertex
+                else 0
+            )
         if delta == 0:
             continue
-        end = s.first_index + s.num_indices
         for k in range(s.first_index, end):
             rebased[k] = raw_indices[k] + delta
     # Slice the (shared) index buffer down to only the matching
@@ -257,10 +266,12 @@ def _build_geometry_ivo(
     old_to_new: dict[int, int] = {}
     new_positions: list[tuple[float, float, float]] = []
     new_uvs = [] if geom.uvs is not None else None
+    new_uvs2 = [] if geom.uvs2 is not None else None
     new_colors = [] if geom.colors is not None else None
     new_normals = [] if geom.normals is not None else None
     pos_src = geom.positions
     uv_src = geom.uvs
+    uv2_src = geom.uvs2
     col_src = geom.colors
     nrm_src = geom.normals
     for old_idx in sliced_indices:
@@ -269,6 +280,8 @@ def _build_geometry_ivo(
             new_positions.append(pos_src[old_idx])
             if new_uvs is not None and uv_src is not None and old_idx < len(uv_src):
                 new_uvs.append(uv_src[old_idx])
+            if new_uvs2 is not None and uv2_src is not None and old_idx < len(uv2_src):
+                new_uvs2.append(uv2_src[old_idx])
             if new_colors is not None and col_src is not None and old_idx < len(col_src):
                 new_colors.append(col_src[old_idx])
             if new_normals is not None and nrm_src is not None and old_idx < len(nrm_src):
@@ -276,6 +289,7 @@ def _build_geometry_ivo(
 
     geom.positions = new_positions
     geom.uvs = new_uvs
+    geom.uvs2 = new_uvs2
     geom.colors = new_colors
     geom.normals = new_normals
     geom.indices = [old_to_new[i] for i in sliced_indices]
@@ -373,13 +387,25 @@ def _apply_ivo_position_scale(
         if ext in (".skin", ".chr"):
             return
 
+    def _valid_bbox(b) -> bool:
+        mn_, mx_ = b
+        return (
+            all(mx_[i] >= mn_[i] for i in range(3))
+            and any(mx_[i] > mn_[i] for i in range(3))
+        )
+
     details = mesh.mesh_details
-    bbox = details.scaling_bounding_box
-    if bbox == ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0)):
+    # Per VerseForge's verified #ivo layout:
+    # - ``bounding_box`` (offset +24) is in object space (no node table).
+    # - ``scaling_bounding_box`` (offset +48) is the union of node-local
+    #   boxes, used when nodes place the subsets (``ivo_node_index`` set).
+    if node.ivo_node_index is not None and _valid_bbox(details.scaling_bounding_box):
+        bbox = details.scaling_bounding_box
+    elif _valid_bbox(details.bounding_box):
         bbox = details.bounding_box
-    (mn, mx) = bbox
-    if mn == mx:
+    else:
         return
+    (mn, mx) = bbox
 
     cx = (mx[0] + mn[0]) * 0.5
     cy = (mx[1] + mn[1]) * 0.5

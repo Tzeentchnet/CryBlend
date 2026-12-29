@@ -1294,29 +1294,42 @@ class CryEngine:
         """Build an :class:`AnimationClip` from a :class:`ChunkIvoCAF`.
 
         Bone hashes are resolved against ``skinning_info.compiled_bones``
-        (which uses the same CRC32-of-bone-name controller IDs). When
-        :class:`ChunkIvoAnimInfo` is present, ``duration_secs`` is set
-        from ``end_frame / FPS``; otherwise we fall back to the longest
-        observed key time.
+        (which uses the same CRC32-of-bone-name controller IDs). Frame
+        indices are converted to seconds via ``info.frames_per_second``,
+        and the locator root track (``IVO_ROOT_HASH``) is skipped.
         """
+        from ..models.ivo_animation import IVO_ROOT_HASH
+
+        fps = info.frames_per_second if info is not None else 0
         clip = AnimationClip(name=name)
         for bone_hash in set(caf.rotations) | set(caf.positions):
+            if bone_hash == IVO_ROOT_HASH:
+                clip.skipped_root_tracks += 1
+                continue
             track = self._track_from_ivo_bone(
                 bone_hash,
                 caf.rotation_times.get(bone_hash, []),
                 caf.rotations.get(bone_hash, []),
                 caf.position_times.get(bone_hash, []),
                 caf.positions.get(bone_hash, []),
+                fps=fps,
             )
             if track is not None:
                 clip.tracks.append(track)
         if not clip.tracks:
             return None
 
-        if info is not None and info.frames_per_second > 0:
-            clip.duration_secs = info.end_frame / float(info.frames_per_second)
+        if info is not None and info.is_additive:
+            clip.is_additive = True
+            clip.clip_kind = "additive"
+
+        if info is not None and fps > 0 and info.end_frame >= info.start_frame:
+            clip.duration_secs = (
+                info.end_frame - info.start_frame
+            ) / float(fps)
         else:
             clip.duration_secs = _longest_track_time(clip.tracks)
+        _update_animation_clip_diagnostics(clip)
         return clip
 
     def _build_clips_from_ivo_dba(
@@ -1326,6 +1339,8 @@ class CryEngine:
         :class:`IvoAnimationBlock` in a DBA library, naming each via
         the matching :class:`ChunkIvoDBAMetadata` entry when available.
         """
+        from ..models.ivo_animation import IVO_ROOT_HASH
+
         out: list[AnimationClip] = []
 
         dba: ChunkIvoDBAData | None = None
@@ -1339,40 +1354,54 @@ class CryEngine:
             return out
 
         for i, block in enumerate(dba.animation_blocks):
+            entry = (
+                meta.entries[i]
+                if meta is not None and i < len(meta.entries)
+                else None
+            )
             if meta is not None and i < len(meta.anim_paths):
                 name = PurePosixPath(meta.anim_paths[i]).stem or f"anim_{i}"
                 source_file_name = meta.anim_paths[i]
-                fps = (
-                    meta.entries[i].frames_per_second
-                    if i < len(meta.entries)
-                    else 0
-                )
             else:
                 name = f"anim_{i}"
                 source_file_name = model.file_name or ""
-                fps = 0
+            fps = entry.frames_per_second if entry is not None else 0
 
             clip = AnimationClip(name=name)
             _annotate_animation_clip(clip, source_file_name)
+            if entry is not None and entry.is_additive:
+                clip.is_additive = True
+                clip.clip_kind = "additive"
+
             for bone_hash in set(block.rotations) | set(block.positions):
+                if bone_hash == IVO_ROOT_HASH:
+                    clip.skipped_root_tracks += 1
+                    continue
                 track = self._track_from_ivo_bone(
                     bone_hash,
                     block.rotation_times.get(bone_hash, []),
                     block.rotations.get(bone_hash, []),
                     block.position_times.get(bone_hash, []),
                     block.positions.get(bone_hash, []),
+                    fps=fps,
                 )
                 if track is not None:
                     clip.tracks.append(track)
             if not clip.tracks:
                 continue
 
-            if fps > 0:
+            if (
+                entry is not None
+                and fps > 0
+                and entry.end_frame >= entry.start_frame
+                and entry.end_frame > 0
+            ):
                 clip.duration_secs = (
-                    _longest_track_time(clip.tracks) / float(fps)
-                )
+                    entry.end_frame - entry.start_frame
+                ) / float(fps)
             else:
                 clip.duration_secs = _longest_track_time(clip.tracks)
+            _update_animation_clip_diagnostics(clip)
             out.append(clip)
 
         return out
@@ -1384,15 +1413,18 @@ class CryEngine:
         rotations: list[tuple[float, float, float, float]],
         pos_times: list[float],
         positions: list[tuple[float, float, float]],
+        *,
+        fps: int = 0,
     ) -> BoneAnimationTrack | None:
         if not rotations and not positions:
             return None
+        inv_fps = (1.0 / float(fps)) if fps > 0 else 1.0
         return BoneAnimationTrack(
             bone_name=self._bone_name_for_controller(bone_hash),
             controller_id=bone_hash,
-            pos_times=list(pos_times),
+            pos_times=[float(t) * inv_fps for t in pos_times],
             positions=list(positions),
-            rot_times=list(rot_times),
+            rot_times=[float(t) * inv_fps for t in rot_times],
             rotations=_continuous_quaternions(rotations),
         )
 

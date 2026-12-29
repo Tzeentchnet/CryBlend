@@ -83,6 +83,7 @@ def test_decompress_snorm_scales_int16() -> None:
 def test_is_channel_active_uses_flt_max_sentinel() -> None:
     assert is_channel_active(0.0)
     assert is_channel_active(123.456)
+    assert not is_channel_active(1e30)
     assert not is_channel_active(FLT_MAX_SENTINEL)
     assert not is_channel_active(FLT_MAX_SENTINEL + 1.0)
 
@@ -93,16 +94,22 @@ def test_read_time_keys_ubyte_format() -> None:
     assert times == [0.0, 5.0, 10.0, 30.0]
 
 
-def test_read_time_keys_uint16_header_interpolates() -> None:
-    payload = struct.pack("<HHI", 10, 30, 0)  # start, end, marker
+def test_read_time_keys_u16_format() -> None:
+    payload = struct.pack("<3H", 0, 120, 300)
+    times = read_time_keys(_br(payload), 3, 0x8041)
+    assert times == [0.0, 120.0, 300.0]
+
+
+def test_read_time_keys_bitmask_format() -> None:
+    # Range 10..17 (8 bits): bits 0, 2, 7 -> frames 10, 12, 17.
+    mask = (1 << 0) | (1 << 2) | (1 << 7)
+    payload = struct.pack("<HHB", 10, 17, mask)
     times = read_time_keys(_br(payload), 3, 0x8042)
-    assert times[0] == 10.0
-    assert times[-1] == 30.0
-    assert times[1] == 20.0  # halfway
+    assert times == [10.0, 12.0, 17.0]
 
 
-def test_read_time_keys_uint16_header_single_key_uses_start() -> None:
-    payload = struct.pack("<HHI", 7, 99, 0)
+def test_read_time_keys_bitmask_single_key() -> None:
+    payload = struct.pack("<HHB", 7, 7, 0x01)
     times = read_time_keys(_br(payload), 1, 0x8042)
     assert times == [7.0]
 
@@ -111,10 +118,25 @@ def test_read_rotation_keys_returns_quats() -> None:
     payload = struct.pack("<4f", 0.1, 0.2, 0.3, 0.9) + struct.pack(
         "<4f", 1.0, 0.0, 0.0, 0.0
     )
-    quats = read_rotation_keys(_br(payload), 2)
+    quats = read_rotation_keys(_br(payload), 2, 0x8040)
     assert len(quats) == 2
     assert quats[0] == pytest.approx((0.1, 0.2, 0.3, 0.9), rel=1e-6)
     assert quats[1] == (1.0, 0.0, 0.0, 0.0)
+
+
+def test_read_rotation_keys_quat48_format() -> None:
+    # Identity quaternion in SmallTree 48-bit (max_idx=3 -> w reconstructed,
+    # x=y=z=0 encoded as 16383 each).
+    val = (3 << 46) | (16383 << 30) | (16383 << 15) | 16383
+    payload = struct.pack("<3H", val & 0xFFFF, (val >> 16) & 0xFFFF, (val >> 32) & 0xFFFF)
+    quats = read_rotation_keys(_br(payload), 1, 0x8240)
+    assert len(quats) == 1
+    assert quats[0][3] == pytest.approx(1.0, abs=1e-3)
+    assert quats[0][0] == pytest.approx(0.0, abs=1e-3)
+
+
+def test_read_rotation_keys_unknown_format_returns_empty() -> None:
+    assert read_rotation_keys(_br(b"\x00" * 16), 2, 0x8340) == []
 
 
 def test_read_position_keys_float_vector3() -> None:
@@ -125,45 +147,50 @@ def test_read_position_keys_float_vector3() -> None:
     assert positions == [(1.0, 2.0, 3.0), (4.0, 5.0, 6.0)]
 
 
-def test_read_position_keys_snorm_full() -> None:
-    # 24-byte header: channel mask (ignored) + scale.
-    header = struct.pack("<3f", 0.0, 0.0, 0.0) + struct.pack(
-        "<3f", 2.0, 4.0, 8.0
+def test_read_position_keys_0xc1_interleaved_u16() -> None:
+    # 24-byte header: scale (3f) + offset (3f). Y inactive (FLT_MAX).
+    # Key-by-key order: x0, z0, x1, z1.
+    header = struct.pack("<3f", 0.01, FLT_MAX_SENTINEL, 0.1) + struct.pack(
+        "<3f", 1.0, 5.0, -2.0
     )
-    payload = header + struct.pack("<3h", 32767, -32767, 0)
-    positions = read_position_keys(_br(payload), 1, 0xC142)
-    assert positions[0] == (2.0, -4.0, 0.0)
+    payload = header + struct.pack("<4H", 100, 20, 300, 40)
+    positions = read_position_keys(_br(payload), 2, 0xC142)
+    assert positions[0] == pytest.approx((2.0, 5.0, 0.0), abs=1e-5)
+    assert positions[1] == pytest.approx((4.0, 5.0, 2.0), abs=1e-5)
 
 
-def test_read_position_keys_snorm_packed_skips_inactive() -> None:
-    # X active (mask=0), Y inactive (FLT_MAX), Z active (mask=0).
-    header = struct.pack("<3f", 0.0, FLT_MAX_SENTINEL, 0.0) + struct.pack(
-        "<3f", 2.0, 1.0, 3.0
+def test_read_position_keys_0xc2_planar_u16() -> None:
+    # 24-byte header: scale (3f) + offset (3f). Y inactive (FLT_MAX).
+    # Axis-by-axis order: x0, x1, z0, z1.
+    header = struct.pack("<3f", 0.01, FLT_MAX_SENTINEL, 0.1) + struct.pack(
+        "<3f", 1.0, 5.0, -2.0
     )
-    # Only X and Z are read for each key (4 bytes per key).
-    payload = header + struct.pack("<2h", 32767, -32767)
-    positions = read_position_keys(_br(payload), 1, 0xC242)
-    assert positions[0] == (2.0, 0.0, -3.0)
+    payload = header + struct.pack("<4H", 100, 300, 20, 40)
+    positions = read_position_keys(_br(payload), 2, 0xC242)
+    assert positions[0] == pytest.approx((2.0, 5.0, 0.0), abs=1e-5)
+    assert positions[1] == pytest.approx((4.0, 5.0, 2.0), abs=1e-5)
 
 
 # ----------------------------------------------- ChunkIvoAnimInfo -------
 
 
 def test_ivo_anim_info_901_parses_48_byte_record() -> None:
-    body = struct.pack("<I", 0)            # flags
+    body = struct.pack("<I", 1)            # flags (additive)
     body += struct.pack("<HH", 30, 42)     # FPS, num bones
-    body += struct.pack("<II", 0, 60)      # reserved, end frame
+    body += struct.pack("<III", 0, 10, 70) # reserved, start_frame, end_frame
     body += struct.pack("<4f", 0.0, 0.0, 0.0, 1.0)  # start rotation
     body += struct.pack("<3f", 1.0, 2.0, 3.0)        # start position
-    body += struct.pack("<I", 0xDEADBEEF)            # padding
 
     chunk = _drive(ChunkType.IvoAnimInfo, 0x901, body)
     assert isinstance(chunk, ChunkIvoAnimInfo901)
+    assert chunk.is_additive is True
     assert chunk.frames_per_second == 30
     assert chunk.num_bones == 42
-    assert chunk.end_frame == 60
+    assert chunk.start_frame == 10
+    assert chunk.end_frame == 70
+    assert chunk.duration_secs == pytest.approx(2.0)
+    assert chunk.start_rotation == (0.0, 0.0, 0.0, 1.0)
     assert chunk.start_position == (1.0, 2.0, 3.0)
-    assert chunk.padding == 0xDEADBEEF
 
 
 # ----------------------------------------------- ChunkIvoCAF_900 --------
@@ -174,30 +201,28 @@ def _make_caf_block_with_one_bone() -> bytes:
     bone_hash = 0x12345678
 
     # Controller header lives at offset = 12 (block hdr) + 4 (bone hash) = 16
-    controller_start = 12 + 4
-    # Lay out keyframe data right after the 24-byte controller entry.
-    # Rotation: 8-byte time header (HHI) + 16-byte quat = 24 bytes.
-    # Position: 8-byte time header + 12-byte float-vec3 = 20 bytes.
-    rot_time_offset_local = 24                      # right after controller
-    rot_data_offset_local = 24 + 8                  # after the 8-byte time hdr
-    pos_time_offset_local = 24 + 8 + 16             # after the rotation data
-    pos_data_offset_local = pos_time_offset_local + 8  # after pos time hdr
+    # Rotation: 5-byte bitmask time header (HHB) + 16-byte quat = 21 bytes.
+    # Position: 5-byte bitmask time header (HHB) + 12-byte float-vec3 = 17 bytes.
+    rot_time_offset_local = 24
+    rot_data_offset_local = 24 + 5
+    pos_time_offset_local = 24 + 5 + 16
+    pos_data_offset_local = pos_time_offset_local + 5
 
     controller = struct.pack(
         "<HHII HHII",
         1,                       # num rot keys
-        0x8042,                  # rot format flags (u16 time hdr + uncompressed quat)
+        0x8042,                  # rot format flags (bitmask + uncompressed quat)
         rot_time_offset_local,   # rot time offset
         rot_data_offset_local,   # rot data offset
         1,                       # num pos keys
-        0xC042,                  # pos format flags (u16 time hdr + float vec3)
+        0xC042,                  # pos format flags (bitmask + float vec3)
         pos_time_offset_local,
         pos_data_offset_local,
     )
 
-    rot_time = struct.pack("<HHI", 0, 0, 0)
+    rot_time = struct.pack("<HHB", 0, 0, 1)
     rot_data = struct.pack("<4f", 0.0, 0.0, 0.0, 1.0)
-    pos_time = struct.pack("<HHI", 0, 0, 0)
+    pos_time = struct.pack("<HHB", 0, 0, 1)
     pos_data = struct.pack("<3f", 7.0, 8.0, 9.0)
 
     payload = (
@@ -274,11 +299,11 @@ def test_ivo_dba_data_900_parses_two_blocks() -> None:
 
 
 def _make_metadata_body(paths: list[str]) -> bytes:
-    body = struct.pack("<I", len(paths))
+    body = struct.pack("<II", len(paths), 0)  # anim_count, unused
     for _ in paths:
         body += struct.pack("<I", 2)             # flags
         body += struct.pack("<HH", 30, 5)        # FPS, num controllers
-        body += struct.pack("<II", 0, 17)        # unknown1, unknown2
+        body += struct.pack("<III", 0, 10, 40)   # unknown1, start_frame, end_frame
         body += struct.pack("<4f", 0.0, 0.0, 0.0, 1.0)
         body += struct.pack("<3f", 1.0, 2.0, 3.0)
     for p in paths:
@@ -294,6 +319,8 @@ def test_ivo_dba_metadata_900_parses_entries_and_paths() -> None:
     assert chunk.anim_paths == ["anim/idle.caf", "anim/walk.caf"]
     assert chunk.entries[0].frames_per_second == 30
     assert chunk.entries[0].num_controllers == 5
+    assert chunk.entries[0].start_frame == 10
+    assert chunk.entries[0].end_frame == 40
     assert chunk.entries[1].start_position == (1.0, 2.0, 3.0)
 
 
@@ -302,3 +329,42 @@ def test_ivo_dba_metadata_901_uses_same_layout() -> None:
     chunk = _drive(ChunkType.IvoDBAMetadata, 0x901, body)
     assert isinstance(chunk, ChunkIvoDBAMetadata901)
     assert chunk.anim_paths == ["only.caf"]
+
+
+def test_ivo_dba_data_900_skips_leading_padding() -> None:
+    bone_hash = 0xAA000001
+    controller = struct.pack("<HHII HHII", 0, 0, 0, 0, 0, 0, 0, 0)
+    blk_body = struct.pack("<I", bone_hash) + controller
+    blk = b"#dba" + struct.pack("<HHI", 1, 0xAA55, 12 + len(blk_body)) + blk_body
+    payload = b"\x00" * 12 + blk
+    body = struct.pack("<I", len(payload) + 4) + payload
+
+    chunk = _drive(ChunkType.IvoDBAData, 0x900, body)
+    assert isinstance(chunk, ChunkIvoDBAData900)
+    assert len(chunk.animation_blocks) == 1
+    assert chunk.animation_blocks[0].bone_hashes == [bone_hash]
+
+
+def test_cryengine_ivo_caf_converts_frames_to_secs_and_skips_root_hash() -> None:
+    from cryengine_importer.core.cryengine import CryEngine
+    from cryengine_importer.io.pack_fs import InMemoryFileSystem
+    from cryengine_importer.models.ivo_animation import IVO_ROOT_HASH
+
+    caf = ChunkIvoCAF900()
+    caf.rotations[IVO_ROOT_HASH] = [(0.0, 0.0, 0.0, 1.0)]
+    caf.rotation_times[IVO_ROOT_HASH] = [0.0]
+    caf.rotations[0x1234] = [(0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.0, 1.0)]
+    caf.rotation_times[0x1234] = [0.0, 30.0]
+
+    info = ChunkIvoAnimInfo901()
+    info.frames_per_second = 30
+    info.start_frame = 0
+    info.end_frame = 30
+
+    eng = CryEngine("dummy.cga", InMemoryFileSystem())
+    clip = eng._ivo_caf_to_clip("open", caf, info)
+    assert clip is not None
+    assert clip.skipped_root_tracks == 1
+    assert len(clip.tracks) == 1
+    assert clip.tracks[0].rot_times == pytest.approx([0.0, 1.0])
+    assert clip.duration_secs == pytest.approx(1.0)

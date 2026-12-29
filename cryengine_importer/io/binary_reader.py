@@ -265,7 +265,14 @@ class BinaryReader:
         return (self.read_f32(), self.read_f32())
 
     def read_uv_half(self) -> tuple[float, float]:
-        return (self.read_half(), self.read_half())
+        u = self.read_half()
+        v = self.read_half()
+        # Some Star Citizen assets (e.g. 400i landing gear) store
+        # NaN/Inf half-float UVs, which break Blender/glTF exporters.
+        return (
+            u if math.isfinite(u) else 0.0,
+            v if math.isfinite(v) else 0.0,
+        )
 
     def read_irgba(self, alpha: float | None = None) -> tuple[float, float, float, float]:
         r = self.read_u8() / 255.0

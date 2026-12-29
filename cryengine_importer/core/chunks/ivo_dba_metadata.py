@@ -32,7 +32,11 @@ class ChunkIvoDBAMetadata(Chunk):
         self.anim_paths: list[str] = []
 
     def _read_body(self, br: "BinaryReader") -> None:
+        # Layout verified against VerseForge dba.py:
+        # u32 anim_count, u32 unused, count * 48-byte entries, then
+        # NUL-separated .caf paths in entry order.
         self.anim_count = br.read_u32()
+        br.read_u32()  # unused header word
         for _ in range(self.anim_count):
             self.entries.append(
                 IvoDBAMetaEntry(
@@ -40,7 +44,8 @@ class ChunkIvoDBAMetadata(Chunk):
                     frames_per_second=br.read_u16(),
                     num_controllers=br.read_u16(),
                     unknown1=br.read_u32(),
-                    unknown2=br.read_u32(),
+                    start_frame=br.read_u32(),
+                    end_frame=br.read_u32(),
                     start_rotation=br.read_quat(),
                     start_position=br.read_vec3(),
                 )

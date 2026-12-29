@@ -502,3 +502,29 @@ def test_cryengine_loads_ivo_cgf_with_node_mesh_combo() -> None:
     geom = root.children[0]
     assert isinstance(geom.mesh_data, ChunkIvoSkinMesh900)
     assert geom.material_id == 0  # only one material index in the table
+
+
+def test_ivo_skin_mesh_900_decodes_uv2_without_overwriting_normals() -> None:
+    """0x38A581FE is the second UV set (half2), NOT normals."""
+    n_verts = 2
+    body = b"\x00" * 4
+    body += _ivo_mesh_details(n_verts, 0, 0)
+    body += b"\x00" * 92
+
+    # Real normals (float3, 12 bpe).
+    body += struct.pack("<II", int(DatastreamType.IVONORMALS), 12)
+    body += struct.pack("<6f", 0.0, 0.0, 1.0, 0.0, 1.0, 0.0)
+    body += b"\x00" * ((-len(body)) & 7)
+
+    # 4 bytes of alignment padding before UV2 stream.
+    body += b"\x00" * 4
+
+    # UV2 stream (0x38A581FE, half2, 4 bpe) including a NaN half-float.
+    body += struct.pack("<II", int(DatastreamType.IVOUVS2), 4)
+    body += struct.pack("<4e", 0.25, 0.75, float("nan"), float("inf"))
+    body += b"\x00" * ((-len(body)) & 7)
+
+    chunk = _drive_ivo(ChunkType.IvoSkin, 0x900, body)
+    assert isinstance(chunk, ChunkIvoSkinMesh900)
+    assert chunk.normals == [(0.0, 0.0, 1.0), (0.0, 1.0, 0.0)]
+    assert chunk.uvs2 == [(0.25, 0.75), (0.0, 0.0)]

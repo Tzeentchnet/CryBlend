@@ -58,6 +58,7 @@ class MeshGeometry:
     indices: list[int] = field(default_factory=list)
     normals: list[tuple[float, float, float]] | None = None
     uvs: list[tuple[float, float]] | None = None
+    uvs2: list[tuple[float, float]] | None = None
     colors: list[tuple[float, float, float, float]] | None = None
     subsets: list[SubsetRange] = field(default_factory=list)
     morph_targets: list[MorphTarget] = field(default_factory=list)

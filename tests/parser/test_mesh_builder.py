@@ -474,3 +474,89 @@ def test_build_geometry_ivo_prefers_explicit_colors_over_per_vertex_color() -> N
     geom = build_geometry(node)
     assert geom is not None
     assert geom.colors == explicit
+
+
+def test_build_geometry_ivo_compacts_uvs2_and_uses_vertex_base() -> None:
+    verts_uvs = [_vu((float(i), 0.0, 0.0)) for i in range(6)]
+    uvs2 = [(float(i) * 0.1, float(i) * 0.2) for i in range(6)]
+    # Subset 0 uses local indices [2, 0, 1] with vertex_base=3 -> global [5, 3, 4].
+    subset = IvoMeshSubset(
+        mat_id=5,
+        node_parent_index=0,
+        first_index=0,
+        num_indices=3,
+        first_vertex=3,
+        unknown=3,  # vertex_base
+        num_vertices=3,
+    )
+    skin = _make_ivo_skin_mesh(
+        verts_uvs=verts_uvs,
+        indices=[2, 0, 1],
+        subsets=[subset],
+    )
+    skin.uvs2 = uvs2
+
+    node = ChunkNode823()
+    node.ivo_node_index = 0
+    node.mesh_data = skin  # type: ignore[assignment]
+
+    geom = build_geometry(node)
+    assert geom is not None
+    assert geom.positions == [(5.0, 0.0, 0.0), (3.0, 0.0, 0.0), (4.0, 0.0, 0.0)]
+    assert geom.uvs2 == [(0.5, 1.0), (0.30000000000000004, 0.6000000000000001), (0.4, 0.8)]
+    assert geom.indices == [0, 1, 2]
+
+
+def test_build_geometry_ivo_fallback_rebasing_avoids_negative_indices() -> None:
+    """When vertex_base is 0 and first triangle does not start at the
+    subset's min index, fallback rebasing must not produce negative indices."""
+    verts_uvs = [_vu((float(i), 0.0, 0.0)) for i in range(6)]
+    subset = IvoMeshSubset(
+        mat_id=0,
+        node_parent_index=0,
+        first_index=0,
+        num_indices=3,
+        first_vertex=3,
+        unknown=0,
+        num_vertices=3,
+    )
+    skin = _make_ivo_skin_mesh(
+        verts_uvs=verts_uvs,
+        indices=[2, 0, 1],
+        subsets=[subset],
+    )
+    node = ChunkNode823()
+    node.ivo_node_index = 0
+    node.mesh_data = skin  # type: ignore[assignment]
+
+    geom = build_geometry(node)
+    assert geom is not None
+    assert geom.positions == [(5.0, 0.0, 0.0), (3.0, 0.0, 0.0), (4.0, 0.0, 0.0)]
+
+
+def test_build_geometry_ivo_picks_bbox_by_node_space() -> None:
+    """Node-table meshes use scaling_bounding_box; node-less meshes use bounding_box."""
+    skin = _make_ivo_skin_mesh(
+        verts_uvs=[_vu((1.0, 0.0, 0.0)), _vu((-1.0, 0.0, 0.0)), _vu((0.0, 1.0, 0.0))],
+        indices=[0, 1, 2],
+        subsets=[
+            IvoMeshSubset(mat_id=0, node_parent_index=0, first_index=0, num_indices=3, first_vertex=0, num_vertices=3)
+        ],
+    )
+    skin.verts_uvs_bpe = 16
+    skin.mesh_details.bounding_box = ((-10.0, -1.0, -1.0), (10.0, 1.0, 1.0))
+    skin.mesh_details.scaling_bounding_box = ((-2.0, -1.0, -1.0), (2.0, 1.0, 1.0))
+
+    nodeless = ChunkNode823()
+    nodeless.ivo_node_index = None
+    nodeless.mesh_data = skin  # type: ignore[assignment]
+    geom_obj = build_geometry(nodeless)
+    assert geom_obj is not None
+    assert geom_obj.positions[0][0] == 10.0
+
+    with_node = ChunkNode823()
+    with_node.ivo_node_index = 0
+    with_node.mesh_data = skin  # type: ignore[assignment]
+    geom_node = build_geometry(with_node)
+    assert geom_node is not None
+    assert geom_node.positions[0][0] == 2.0
