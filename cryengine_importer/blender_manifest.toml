@@ -1,13 +1,13 @@
 schema_version = "1.0.0"
 
 id = "cryengine_importer"
-version = "0.1.6"
+version = "0.1.7"
 name = "CryEngine Importer"
 tagline = "Import CryEngine model files (.cgf, .cga, .chr, .skin, .cdf)"
 maintainer = "Tzeentchnet <58480142+Tzeentchnet@users.noreply.github.com>"
 type = "add-on"
 
-website = "https://github.com/Markemp/CryBlend"
+website = "https://github.com/Tzeentchnet/CryBlend"
 
 blender_version_min = "5.0.0"
 

@@ -7,7 +7,7 @@ materials, and morph targets — with no external converter step.
 Status: **work in progress** — this README tracks the current source
 tree.
 
-Current manifest version: **0.1.6** (`dist/cryengine_importer-0.1.6.zip`).
+Current manifest version: **0.1.7** (`dist/cryengine_importer-0.1.7.zip`).
 
 ## Installation
 
@@ -265,8 +265,8 @@ Blender keeps separate `5.0`, `5.1`, etc. user extension directories.
 Close any open Blender windows for that version before the install-enable
 step, because Windows can lock the existing extension folder.
 
-For version **0.1.6**, the local build artifact is
-`dist/cryengine_importer-0.1.6.zip`.
+For version **0.1.7**, the local build artifact is
+`dist/cryengine_importer-0.1.7.zip`.
 
 ## Known issues / limitations
 
